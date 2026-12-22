@@ -1,4 +1,7 @@
+mod nnue;
+
 use engine::*;
+use nnue::Nnue;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,149 +24,6 @@ const NO_EVAL: i32 = -CHECKMATE_SCORE;
 const HISTORY_MAX: i32 = 16_384;
 const PIECE_TO: usize = 2 * 6 * 64;
 const NO_MOVE: usize = PIECE_TO;
-
-const PHASE_WEIGHTS: [i32; 6] = [0, 1, 1, 2, 4, 0];
-const MAX_PHASE: i32 = 24;
-
-const NOT_A_FILE: u64 = 0xFEFEFEFEFEFEFEFE;
-const NOT_H_FILE: u64 = 0x7F7F7F7F7F7F7F7F;
-
-const PASSED_MG: [i32; 8] = [0, 0, 10, 20, 35, 60, 100, 0];
-const PASSED_EG: [i32; 8] = [0, 0, 20, 40, 70, 120, 200, 0];
-
-const DOUBLED_MG: i32 = 15;
-const DOUBLED_EG: i32 = 25;
-const ISOLATED_MG: i32 = 15;
-const ISOLATED_EG: i32 = 20;
-const KING_PROX: i32 = 5;
-
-#[rustfmt::skip]
-const MG_PST: [[i32; 64]; 6] = [
-    [
-         0,  0,  0,  0,  0,  0,  0,  0,
-         5, 10, 10,-20,-20, 10, 10,  5,
-         5, -5,-10,  0,  0,-10, -5,  5,
-         0,  0,  0, 20, 20,  0,  0,  0,
-         5,  5, 10, 25, 25, 10,  5,  5,
-        10, 10, 20, 30, 30, 20, 10, 10,
-        50, 50, 50, 50, 50, 50, 50, 50,
-         0,  0,  0,  0,  0,  0,  0,  0,
-    ],
-    [
-        -50,-40,-30,-30,-30,-30,-40,-50,
-        -40,-20,  0,  5,  5,  0,-20,-40,
-        -30,  5, 10, 15, 15, 10,  5,-30,
-        -30,  0, 15, 20, 20, 15,  0,-30,
-        -30,  5, 15, 20, 20, 15,  5,-30,
-        -30,  0, 10, 15, 15, 10,  0,-30,
-        -40,-20,  0,  0,  0,  0,-20,-40,
-        -50,-40,-30,-30,-30,-30,-40,-50,
-    ],
-    [
-        -20,-10,-10,-10,-10,-10,-10,-20,
-        -10,  5,  0,  0,  0,  0,  5,-10,
-        -10, 10, 10, 10, 10, 10, 10,-10,
-        -10,  0, 10, 10, 10, 10,  0,-10,
-        -10,  5,  5, 10, 10,  5,  5,-10,
-        -10,  0,  5, 10, 10,  5,  0,-10,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -20,-10,-10,-10,-10,-10,-10,-20,
-    ],
-    [
-         0,  0,  0,  5,  5,  0,  0,  0,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-         5, 10, 10, 10, 10, 10, 10,  5,
-         0,  0,  0,  0,  0,  0,  0,  0,
-    ],
-    [
-        -20,-10,-10, -5, -5,-10,-10,-20,
-        -10,  0,  5,  0,  0,  0,  0,-10,
-        -10,  5,  5,  5,  5,  5,  0,-10,
-          0,  0,  5,  5,  5,  5,  0, -5,
-         -5,  0,  5,  5,  5,  5,  0, -5,
-        -10,  0,  5,  5,  5,  5,  0,-10,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -20,-10,-10, -5, -5,-10,-10,-20,
-    ],
-    [
-         20, 30, 10,  0,  0, 10, 30, 20,
-         20, 20,  0,  0,  0,  0, 20, 20,
-        -10,-20,-20,-20,-20,-20,-20,-10,
-        -20,-30,-30,-40,-40,-30,-30,-20,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-        -30,-40,-40,-50,-50,-40,-40,-30,
-    ],
-];
-
-#[rustfmt::skip]
-const EG_PST: [[i32; 64]; 6] = [
-    [
-         0,  0,  0,  0,  0,  0,  0,  0,
-         5,  5,  5,  5,  5,  5,  5,  5,
-        10, 10, 10, 10, 10, 10, 10, 10,
-        20, 20, 20, 20, 20, 20, 20, 20,
-        30, 30, 30, 30, 30, 30, 30, 30,
-        50, 50, 50, 50, 50, 50, 50, 50,
-        80, 80, 80, 80, 80, 80, 80, 80,
-         0,  0,  0,  0,  0,  0,  0,  0,
-    ],
-    [
-        -50,-40,-30,-30,-30,-30,-40,-50,
-        -40,-20,  0,  5,  5,  0,-20,-40,
-        -30,  5, 10, 15, 15, 10,  5,-30,
-        -30,  0, 15, 20, 20, 15,  0,-30,
-        -30,  5, 15, 20, 20, 15,  5,-30,
-        -30,  0, 10, 15, 15, 10,  0,-30,
-        -40,-20,  0,  0,  0,  0,-20,-40,
-        -50,-40,-30,-30,-30,-30,-40,-50,
-    ],
-    [
-        -20,-10,-10,-10,-10,-10,-10,-20,
-        -10,  5,  0,  0,  0,  0,  5,-10,
-        -10, 10, 10, 10, 10, 10, 10,-10,
-        -10,  0, 10, 10, 10, 10,  0,-10,
-        -10,  5,  5, 10, 10,  5,  5,-10,
-        -10,  0,  5, 10, 10,  5,  0,-10,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -20,-10,-10,-10,-10,-10,-10,-20,
-    ],
-    [
-         0,  0,  0,  5,  5,  0,  0,  0,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-        -5,  0,  0,  0,  0,  0,  0, -5,
-         5, 10, 10, 10, 10, 10, 10,  5,
-         0,  0,  0,  0,  0,  0,  0,  0,
-    ],
-    [
-        -20,-10,-10, -5, -5,-10,-10,-20,
-        -10,  0,  5,  0,  0,  0,  0,-10,
-        -10,  5,  5,  5,  5,  5,  0,-10,
-          0,  0,  5,  5,  5,  5,  0, -5,
-         -5,  0,  5,  5,  5,  5,  0, -5,
-        -10,  0,  5,  5,  5,  5,  0,-10,
-        -10,  0,  0,  0,  0,  0,  0,-10,
-        -20,-10,-10, -5, -5,-10,-10,-20,
-    ],
-    [
-        -50,-30,-30,-30,-30,-30,-30,-50,
-        -30,-30,  0,  0,  0,  0,-30,-30,
-        -30,-10, 20, 30, 30, 20,-10,-30,
-        -30,-10, 30, 40, 40, 30,-10,-30,
-        -30,-10, 30, 40, 40, 30,-10,-30,
-        -30,-10, 20, 30, 30, 20,-10,-30,
-        -30,-20,-10,  0,  0,-10,-20,-30,
-        -50,-40,-30,-20,-20,-30,-40,-50,
-    ],
-];
 
 #[derive(Clone, Copy)]
 enum TTFlag {
@@ -190,163 +50,6 @@ impl Default for TTEntry {
             flag: TTFlag::Exact,
             best_move: None,
         }
-    }
-}
-
-fn game_phase(pos: &Position) -> i32 {
-    let mut phase = 0i32;
-    for (piece, &weight) in PHASE_WEIGHTS.iter().enumerate() {
-        let w = pos.bitboards.pieces[Color::White as usize][piece].count_ones() as i32;
-        let b = pos.bitboards.pieces[Color::Black as usize][piece].count_ones() as i32;
-        phase += (w + b) * weight;
-    }
-    phase.min(MAX_PHASE)
-}
-
-fn evaluate(pos: &Position) -> i32 {
-    let phase = game_phase(pos);
-    let mut mg = 0i32;
-    let mut eg = 0i32;
-
-    for piece in 0..6 {
-        let value = PIECE_VALUES[piece];
-
-        let mut wb = pos.bitboards.pieces[Color::White as usize][piece];
-        while wb != 0 {
-            let sq = wb.trailing_zeros() as usize;
-            wb &= wb - 1;
-            mg += value + MG_PST[piece][sq];
-            eg += value + EG_PST[piece][sq];
-        }
-
-        let mut bb = pos.bitboards.pieces[Color::Black as usize][piece];
-        while bb != 0 {
-            let sq = bb.trailing_zeros() as usize;
-            bb &= bb - 1;
-            let mirrored = sq ^ 56;
-            mg -= value + MG_PST[piece][mirrored];
-            eg -= value + EG_PST[piece][mirrored];
-        }
-    }
-
-    let wp = pos.bitboards.pieces[Color::White as usize][Piece::Pawn as usize];
-    let bp = pos.bitboards.pieces[Color::Black as usize][Piece::Pawn as usize];
-
-    let mut tmp = bp | ((bp & NOT_H_FILE) << 1) | ((bp & NOT_A_FILE) >> 1);
-
-    tmp |= tmp >> 8;
-    tmp |= tmp >> 16;
-    tmp |= tmp >> 32;
-
-    let w_passed = wp & !tmp;
-
-    let mut tmp = wp | ((wp & NOT_H_FILE) << 1) | ((wp & NOT_A_FILE) >> 1);
-
-    tmp |= tmp << 8;
-    tmp |= tmp << 16;
-    tmp |= tmp << 32;
-
-    let b_passed = bp & !tmp;
-
-    let mut wpp = w_passed;
-    while wpp != 0 {
-        let sq = wpp.trailing_zeros() as usize;
-        wpp &= wpp - 1;
-        let rank = sq / 8;
-        mg += PASSED_MG[rank];
-        eg += PASSED_EG[rank];
-    }
-
-    let mut bpp = b_passed;
-    while bpp != 0 {
-        let sq = bpp.trailing_zeros() as usize;
-        bpp &= bpp - 1;
-        let rank = (sq ^ 56) / 8;
-        mg -= PASSED_MG[rank];
-        eg -= PASSED_EG[rank];
-    }
-
-    let mut w_doubled = 0i32;
-    let mut b_doubled = 0i32;
-
-    for file in 0..8 {
-        let mask = 0x0101010101010101u64 << file;
-
-        let wn = ((wp & mask) >> file).count_ones() as i32;
-        if wn > 1 {
-            w_doubled += wn - 1;
-        }
-
-        let bn = ((bp & mask) >> file).count_ones() as i32;
-        if bn > 1 {
-            b_doubled += bn - 1;
-        }
-    }
-
-    let mut w_isolated = 0i32;
-    let mut b_isolated = 0i32;
-
-    for file in 0..8usize {
-        let file_mask = 0x0101010101010101u64 << file;
-
-        let left = if file > 0 {
-            0x0101010101010101u64 << (file - 1)
-        } else {
-            0
-        };
-        let right = if file < 7 {
-            0x0101010101010101u64 << (file + 1)
-        } else {
-            0
-        };
-
-        if wp & file_mask != 0 && (wp & (left | right)) == 0 {
-            w_isolated += (wp & file_mask).count_ones() as i32;
-        }
-
-        if bp & file_mask != 0 && (bp & (left | right)) == 0 {
-            b_isolated += (bp & file_mask).count_ones() as i32;
-        }
-    }
-
-    mg += (b_doubled - w_doubled) * DOUBLED_MG;
-    eg += (b_doubled - w_doubled) * DOUBLED_EG;
-    mg += (b_isolated - w_isolated) * ISOLATED_MG;
-    eg += (b_isolated - w_isolated) * ISOLATED_EG;
-
-    let wk =
-        pos.bitboards.pieces[Color::White as usize][Piece::King as usize].trailing_zeros() as usize;
-    let bk =
-        pos.bitboards.pieces[Color::Black as usize][Piece::King as usize].trailing_zeros() as usize;
-
-    let chebyshev = |a: usize, b: usize| -> i32 {
-        let dr = ((a / 8) as i32 - (b / 8) as i32).abs();
-        let df = ((a % 8) as i32 - (b % 8) as i32).abs();
-        dr.max(df)
-    };
-
-    let mut wpp = w_passed;
-    while wpp != 0 {
-        let sq = wpp.trailing_zeros() as usize;
-        wpp &= wpp - 1;
-        let advancement = (sq / 8) as i32;
-        eg += (chebyshev(bk, sq) - chebyshev(wk, sq)) * KING_PROX * advancement;
-    }
-
-    let mut bpp = b_passed;
-    while bpp != 0 {
-        let sq = bpp.trailing_zeros() as usize;
-        bpp &= bpp - 1;
-        let advancement = (7 - sq / 8) as i32;
-        eg -= (chebyshev(wk, sq) - chebyshev(bk, sq)) * KING_PROX * advancement;
-    }
-
-    let score = (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
-
-    if pos.side_to_move == Color::White {
-        score
-    } else {
-        -score
     }
 }
 
@@ -570,10 +273,6 @@ fn pick_move(moves: &mut [(i32, Move)], i: usize) -> (i32, Move) {
     moves[i]
 }
 
-fn draw_score(pos: &Position) -> i32 {
-    -50 * evaluate(pos).signum()
-}
-
 fn score_to_tt(score: i32, ply: usize) -> i32 {
     if score > MATE_BOUND {
         score + ply as i32
@@ -616,6 +315,7 @@ pub struct Bot {
     deadline: Instant,
     nodes: u64,
     timed_out: bool,
+    nnue: Nnue,
 }
 
 impl Bot {
@@ -639,6 +339,7 @@ impl Bot {
             deadline: Instant::now(),
             nodes: 0,
             timed_out: false,
+            nnue: Nnue::new(),
         }
     }
 
@@ -668,6 +369,10 @@ impl Bot {
             self.timed_out = true;
         }
         self.timed_out
+    }
+
+    fn draw_score(&mut self, pos: &Position) -> i32 {
+        -50 * self.nnue.evaluate(pos).signum()
     }
 
     fn is_repetition(&self, pos: &Position) -> bool {
@@ -753,7 +458,7 @@ impl Bot {
         }
 
         if ply >= MAX_DEPTH - 1 {
-            return evaluate(pos);
+            return self.nnue.evaluate(pos);
         }
 
         let side = pos.side_to_move;
@@ -762,7 +467,7 @@ impl Bot {
         let mut best = -CHECKMATE_SCORE + ply as i32;
 
         if !in_check {
-            best = evaluate(pos);
+            best = self.nnue.evaluate(pos);
             if best >= beta {
                 return best;
             }
@@ -821,7 +526,7 @@ impl Bot {
         }
 
         if ply >= MAX_DEPTH - 1 {
-            return evaluate(pos);
+            return self.nnue.evaluate(pos);
         }
 
         let side = pos.side_to_move;
@@ -832,7 +537,7 @@ impl Bot {
         self.hashes.push(hash);
 
         if self.is_repetition(pos) || (pos.halfmove_clock() >= 100 && !in_check) {
-            return draw_score(pos);
+            return self.draw_score(pos);
         }
 
         let can_extend = excluded.is_none() && ply < 2 * self.root_depth as usize;
@@ -865,7 +570,11 @@ impl Bot {
             }
         }
 
-        let eval = if in_check { NO_EVAL } else { evaluate(pos) };
+        let eval = if in_check {
+            NO_EVAL
+        } else {
+            self.nnue.evaluate(pos)
+        };
         self.static_evals[ply] = eval;
 
         let improving = !in_check
@@ -1087,7 +796,7 @@ impl Bot {
         self.static_evals[0] = if gs.position.is_in_check(gs.position.side_to_move) {
             NO_EVAL
         } else {
-            evaluate(&gs.position)
+            self.nnue.evaluate(&gs.position)
         };
 
         let legal = gs.position.get_legal_moves();

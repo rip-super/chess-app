@@ -46,7 +46,7 @@ the bot (`bot/`) is a separate wrapper that uses the engine to actually search f
 ### Other
 
 * Transposition table
-* Piece-square tables
+* NNUE evaluation, a small neural net (768 -> 128x2 -> 1) trained on Stockfish evals from Lichess games
 * Opening book
 
 ---
@@ -154,6 +154,16 @@ python scripts/run_tournament.py \
 ```
 
 the results PGN can be loaded into any chess GUI (like [Lichess analysis](https://lichess.org/analysis) or Arena) to review the games.
+
+### Training the NNUE
+
+the net lives in `bot/src/net.bin`. to train a new one, use a Lichess PGN that has `[%eval]` comments:
+
+```
+pip install -r scripts/requirements.txt
+cargo run --release -p bot --bin nnue_data scripts/games.pgn nnue.bin
+python scripts/train_nnue.py nnue.bin bot/src/net.bin
+```
 
 ---
 
