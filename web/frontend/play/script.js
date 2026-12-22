@@ -350,13 +350,11 @@ async function playGameIntro() {
     overlay.classList.add("is-leaving");
 
     await new Promise(resolve => {
-        await new Promise(resolve => {
-            const fallback = setTimeout(resolve, 2500);
-            overlay.addEventListener("animationend", () => {
-                clearTimeout(fallback);
-                resolve();
-            }, { once: true });
-        });
+        const fallback = setTimeout(resolve, 2500);
+        overlay.addEventListener("animationend", () => {
+            clearTimeout(fallback);
+            resolve();
+        }, { once: true });
     });
 
     overlay.remove();
