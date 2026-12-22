@@ -15,6 +15,13 @@ const TIMEOUT: i32 = i32::MAX;
 const MAX_DEPTH: usize = 128;
 const TT_SIZE: usize = 1 << 20;
 
+const INFINITY: i32 = CHECKMATE_SCORE + 1;
+const MATE_BOUND: i32 = CHECKMATE_SCORE - 1000;
+const NO_EVAL: i32 = -CHECKMATE_SCORE;
+const HISTORY_MAX: i32 = 16_384;
+const PIECE_TO: usize = 2 * 6 * 64;
+const NO_MOVE: usize = PIECE_TO;
+
 const PHASE_WEIGHTS: [i32; 6] = [0, 1, 1, 2, 4, 0];
 const MAX_PHASE: i32 = 24;
 
@@ -540,17 +547,75 @@ impl OpeningBook {
     }
 }
 
+fn is_quiet(mv: Move) -> bool {
+    matches!(
+        mv.flag,
+        MoveFlag::Quiet | MoveFlag::DoublePawnPush | MoveFlag::KingCastle | MoveFlag::QueenCastle
+    )
+}
+
+fn piece_to(pos: &Position, mv: Move) -> usize {
+    let (color, piece) = pos.bitboards.mailbox[mv.from as usize].unwrap_or((0, 0));
+    (color as usize * 6 + piece as usize) * 64 + mv.to as usize
+}
+
+fn pick_move(moves: &mut [(i32, Move)], i: usize) -> (i32, Move) {
+    let mut best = i;
+    for j in i + 1..moves.len() {
+        if moves[j].0 > moves[best].0 {
+            best = j;
+        }
+    }
+    moves.swap(i, best);
+    moves[i]
+}
+
+fn draw_score(pos: &Position) -> i32 {
+    -50 * evaluate(pos).signum()
+}
+
+fn score_to_tt(score: i32, ply: usize) -> i32 {
+    if score > MATE_BOUND {
+        score + ply as i32
+    } else if score < -MATE_BOUND {
+        score - ply as i32
+    } else {
+        score
+    }
+}
+
+fn score_from_tt(score: i32, ply: usize) -> i32 {
+    if score > MATE_BOUND {
+        score - ply as i32
+    } else if score < -MATE_BOUND {
+        score + ply as i32
+    } else {
+        score
+    }
+}
+
+fn add_history(entry: &mut i16, bonus: i32) {
+    *entry += (bonus - *entry as i32 * bonus.abs() / HISTORY_MAX) as i16;
+}
+
 pub struct Bot {
     pub depth: u32,
     pub max_time: Option<Duration>,
     killers: [[Option<Move>; 2]; MAX_DEPTH],
-    history: [[i32; 64]; 6],
-    rep_history: [u64; MAX_DEPTH],
+    history: [i16; PIECE_TO],
+    cont_history: Box<[[i16; PIECE_TO]]>,
+    played: [usize; MAX_DEPTH + 2],
+    hashes: Vec<u64>,
+    root_idx: usize,
+    root_depth: i32,
     tt: Box<[TTEntry]>,
     static_evals: [i32; MAX_DEPTH],
     lmr_table: Box<[[u32; 64]; 64]>,
     book: Option<OpeningBook>,
     stop: Arc<AtomicBool>,
+    deadline: Instant,
+    nodes: u64,
+    timed_out: bool,
 }
 
 impl Bot {
@@ -560,342 +625,383 @@ impl Bot {
             depth: u32::MAX,
             max_time: Some(Duration::from_millis(500)),
             killers: [[None; 2]; MAX_DEPTH],
-            history: [[0; 64]; 6],
-            rep_history: [0; MAX_DEPTH],
+            history: [0; PIECE_TO],
+            cont_history: vec![[0; PIECE_TO]; PIECE_TO + 1].into_boxed_slice(),
+            played: [NO_MOVE; MAX_DEPTH + 2],
+            hashes: Vec::new(),
+            root_idx: 0,
+            root_depth: 0,
             tt: vec![TTEntry::default(); TT_SIZE].into_boxed_slice(),
-            static_evals: [-CHECKMATE_SCORE; MAX_DEPTH],
+            static_evals: [NO_EVAL; MAX_DEPTH],
             lmr_table: build_lmr_table(),
             book: Some(OpeningBook::new(include_str!("book.txt"))),
             stop: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now(),
+            nodes: 0,
+            timed_out: false,
         }
     }
 
     pub fn with_depth(depth: u32) -> Self {
         Bot {
             depth,
-            max_time: Some(Duration::from_millis(500)),
-            killers: [[None; 2]; MAX_DEPTH],
-            history: [[0; 64]; 6],
-            rep_history: [0; MAX_DEPTH],
-            tt: vec![TTEntry::default(); TT_SIZE].into_boxed_slice(),
-            static_evals: [-CHECKMATE_SCORE; MAX_DEPTH],
-            lmr_table: build_lmr_table(),
-            book: Some(OpeningBook::new(include_str!("book.txt"))),
-            stop: Arc::new(AtomicBool::new(false)),
+            ..Bot::new()
         }
     }
 
     pub fn with_time(max_time: Duration) -> Self {
         Bot {
-            depth: u32::MAX,
             max_time: Some(max_time),
-            killers: [[None; 2]; MAX_DEPTH],
-            history: [[0; 64]; 6],
-            rep_history: [0; MAX_DEPTH],
-            tt: vec![TTEntry::default(); TT_SIZE].into_boxed_slice(),
-            static_evals: [-CHECKMATE_SCORE; MAX_DEPTH],
-            lmr_table: build_lmr_table(),
-            book: Some(OpeningBook::new(include_str!("book.txt"))),
-            stop: Arc::new(AtomicBool::new(false)),
+            ..Bot::new()
         }
     }
 
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        self.nodes += 1;
+        if self.stop.load(Ordering::Relaxed)
+            || (self.nodes & 1023 == 0 && Instant::now() >= self.deadline)
+        {
+            self.timed_out = true;
+        }
+        self.timed_out
+    }
+
+    fn is_repetition(&self, pos: &Position) -> bool {
+        let current = self.hashes.len() - 1;
+        let limit = (pos.halfmove_clock() as usize).min(current);
+        (4..=limit)
+            .step_by(2)
+            .any(|back| self.hashes[current - back] == self.hashes[current])
+    }
+
+    fn quiet_history(&self, ply: usize, pt: usize) -> i32 {
+        self.history[pt] as i32
+            + self.cont_history[self.played[ply + 1]][pt] as i32
+            + self.cont_history[self.played[ply]][pt] as i32
+    }
+
+    fn update_quiet_history(&mut self, ply: usize, pt: usize, bonus: i32) {
+        add_history(&mut self.history[pt], bonus);
+        add_history(&mut self.cont_history[self.played[ply + 1]][pt], bonus);
+        add_history(&mut self.cont_history[self.played[ply]][pt], bonus);
+    }
+
     fn score_move(&self, pos: &Position, mv: Move, ply: usize) -> i32 {
+        let promo_bonus = mv.promotion.map_or(0, |p| PIECE_VALUES[p as usize]);
+
         match mv.flag {
             MoveFlag::Capture | MoveFlag::PromotionCapture => {
                 let see_val = see(pos, mv);
-                let promo_bonus = mv.promotion.map_or(0, |p| PIECE_VALUES[p as usize]);
                 if see_val >= 0 {
-                    10_000 + see_val + promo_bonus
+                    1_000_000 + see_val + promo_bonus
                 } else {
-                    see_val + promo_bonus
+                    -1_000_000 + see_val + promo_bonus
                 }
             }
 
-            MoveFlag::EnPassant => 10_000,
+            MoveFlag::EnPassant => 1_000_000,
 
-            MoveFlag::Promotion => 9_500 + mv.promotion.map_or(0, |p| PIECE_VALUES[p as usize]),
+            MoveFlag::Promotion => 950_000 + promo_bonus,
 
             _ => {
                 let k = self.killers[ply];
                 if k[0] == Some(mv) {
-                    return 9_000;
+                    return 900_000;
                 } else if k[1] == Some(mv) {
-                    return 8_000;
+                    return 800_000;
                 }
 
-                let piece = pos.bitboards.mailbox[mv.from as usize].map_or(0, |(_, p)| p as usize);
-                let hist = self.history[piece][mv.to as usize].min(7_000);
-
+                let pt = piece_to(pos, mv);
                 let penalty = if pos.is_attacked_by_pawn(mv.to, pos.side_to_move.opposite()) {
-                    PIECE_VALUES[piece]
+                    PIECE_VALUES[(pt / 64) % 6]
                 } else {
                     0
                 };
 
-                hist - penalty
+                self.quiet_history(ply, pt) - penalty
             }
         }
     }
 
-    fn quiescence(
-        &mut self,
-        pos: &mut Position,
+    fn score_moves(
+        &self,
+        pos: &Position,
+        moves: Vec<Move>,
         ply: usize,
-        mut alpha: i32,
-        beta: i32,
-        deadline: Instant,
-    ) -> i32 {
-        if Instant::now() >= deadline || self.stop.load(Ordering::Relaxed) {
-            return TIMEOUT;
-        }
-
-        let in_check = pos.is_in_check(pos.side_to_move);
-
-        if !in_check {
-            let stand_pat = evaluate(pos);
-
-            if stand_pat >= beta {
-                return beta;
-            }
-
-            if stand_pat > alpha {
-                alpha = stand_pat;
-            }
-        }
-
-        let mut moves = pos.get_legal_moves();
-
-        if moves.is_empty() {
-            return if in_check { -CHECKMATE_SCORE } else { alpha };
-        }
-
-        if !in_check {
-            moves.retain(|mv| {
-                matches!(
-                    mv.flag,
-                    MoveFlag::Capture
-                        | MoveFlag::PromotionCapture
-                        | MoveFlag::EnPassant
-                        | MoveFlag::Promotion
-                )
-            });
-        }
-
-        moves.sort_unstable_by_key(|&mv| -self.score_move(pos, mv, ply));
-
-        for mv in moves {
-            if !in_check && see(pos, mv) < 0 {
-                continue;
-            }
-
-            let undo = pos.make_move(mv);
-            let raw = self.quiescence(pos, ply + 1, -beta, -alpha, deadline);
-            pos.undo_move(mv, undo);
-
-            if raw == TIMEOUT {
-                return TIMEOUT;
-            }
-
-            let score = -raw;
-
-            if score >= beta {
-                return beta;
-            }
-
-            if score > alpha {
-                alpha = score;
-            }
-        }
-
-        alpha
+        tt_move: Option<Move>,
+    ) -> Vec<(i32, Move)> {
+        moves
+            .into_iter()
+            .map(|mv| {
+                let score = if Some(mv) == tt_move {
+                    i32::MAX
+                } else {
+                    self.score_move(pos, mv, ply)
+                };
+                (score, mv)
+            })
+            .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn negamax(
-        &mut self,
-        pos: &mut Position,
-        depth: u32,
-        ply: usize,
-        mut alpha: i32,
-        beta: i32,
-        is_pv: bool,
-        deadline: Instant,
-    ) -> i32 {
-        if Instant::now() >= deadline || self.stop.load(Ordering::Relaxed) {
+    fn quiescence(&mut self, pos: &mut Position, ply: usize, mut alpha: i32, beta: i32) -> i32 {
+        if self.out_of_time() {
             return TIMEOUT;
         }
 
         if ply >= MAX_DEPTH - 1 {
-            return self.quiescence(pos, ply, alpha, beta, deadline);
+            return evaluate(pos);
         }
 
-        let hash = pos.zobrist_hash();
+        let side = pos.side_to_move;
+        let in_check = pos.is_in_check(side);
 
-        self.rep_history[ply] = hash;
-        for i in (0..ply).step_by(2) {
-            if self.rep_history[i] == hash {
-                let eval = evaluate(pos);
-                return if eval > 0 {
-                    -50
-                } else if eval < 0 {
-                    50
-                } else {
-                    0
-                };
+        let mut best = -CHECKMATE_SCORE + ply as i32;
+
+        if !in_check {
+            best = evaluate(pos);
+            if best >= beta {
+                return best;
             }
+            alpha = alpha.max(best);
         }
 
-        let tt_idx = (hash as usize) & (TT_SIZE - 1);
-        let tt_entry = self.tt[tt_idx];
-        let mut tt_move = None;
-
-        if tt_entry.hash == hash {
-            tt_move = tt_entry.best_move;
-
-            if tt_entry.depth >= depth {
-                let score = tt_entry.score;
-                match tt_entry.flag {
-                    TTFlag::Exact => return score,
-                    TTFlag::LowerBound => {
-                        if score >= beta {
-                            return score;
-                        }
-                        alpha = alpha.max(score);
-                    }
-                    TTFlag::UpperBound => {
-                        if score <= alpha {
-                            return score;
-                        }
-                    }
-                }
-            }
-        }
-
-        let in_check = pos.is_in_check(pos.side_to_move);
-
-        if depth == 0 {
-            return self.quiescence(pos, ply, alpha, beta, deadline);
-        }
-
-        if in_check {
-            self.static_evals[ply] = -CHECKMATE_SCORE;
+        let moves = if in_check {
+            pos.get_pseudo_legal_moves()
         } else {
-            self.static_evals[ply] = evaluate(pos);
-        }
+            pos.get_pseudo_legal_captures()
+        };
+        let mut moves = self.score_moves(pos, moves, ply, None);
 
-        let improving = !in_check
-            && ply >= 2
-            && self.static_evals[ply - 2] != -CHECKMATE_SCORE
-            && self.static_evals[ply] > self.static_evals[ply - 2];
+        for i in 0..moves.len() {
+            let (order, mv) = pick_move(&mut moves, i);
+            if !in_check && order < 0 {
+                break;
+            }
 
-        let has_pieces = (1..=4).any(|p| pos.bitboards.pieces[pos.side_to_move as usize][p] != 0);
+            self.played[ply + 2] = piece_to(pos, mv);
+            let undo = pos.make_move(mv);
+            if pos.is_in_check(side) {
+                pos.undo_move(mv, undo);
+                continue;
+            }
+            let raw = self.quiescence(pos, ply + 1, -beta, -alpha);
+            pos.undo_move(mv, undo);
 
-        if depth >= 3 && !in_check && has_pieces {
-            let r = 3 + depth / 4;
-            let null_depth = depth.saturating_sub(r + 1);
-
-            let null_undo = pos.make_null_move();
-            let null_raw =
-                self.negamax(pos, null_depth, ply + 1, -beta, -beta + 1, false, deadline);
-
-            pos.undo_null_move(null_undo);
-
-            if null_raw == TIMEOUT {
+            if raw == TIMEOUT {
                 return TIMEOUT;
             }
 
-            if -null_raw >= beta {
-                return beta;
+            let score = -raw;
+            best = best.max(score);
+            alpha = alpha.max(score);
+
+            if alpha >= beta {
+                break;
             }
         }
 
-        let mut moves = pos.get_legal_moves();
-        if moves.is_empty() {
-            return if pos.is_in_check(pos.side_to_move) {
-                -CHECKMATE_SCORE
-            } else {
-                0
-            };
+        best
+    }
+
+    fn negamax(
+        &mut self,
+        pos: &mut Position,
+        mut depth: i32,
+        ply: usize,
+        mut alpha: i32,
+        beta: i32,
+        excluded: Option<Move>,
+    ) -> i32 {
+        if self.out_of_time() {
+            return TIMEOUT;
         }
 
-        moves.sort_unstable_by_key(|&mv| -self.score_move(pos, mv, ply));
+        if ply >= MAX_DEPTH - 1 {
+            return evaluate(pos);
+        }
 
-        if let Some(tm) = tt_move
-            && let Some(idx) = moves.iter().position(|&m| m == tm)
+        let side = pos.side_to_move;
+        let in_check = pos.is_in_check(side);
+        let hash = pos.zobrist_hash();
+
+        self.hashes.truncate(self.root_idx + ply);
+        self.hashes.push(hash);
+
+        if self.is_repetition(pos) || (pos.halfmove_clock() >= 100 && !in_check) {
+            return draw_score(pos);
+        }
+
+        let can_extend = excluded.is_none() && ply < 2 * self.root_depth as usize;
+        if in_check && can_extend {
+            depth += 1;
+        }
+
+        if depth <= 0 {
+            return self.quiescence(pos, ply, alpha, beta);
+        }
+
+        let is_pv = beta - alpha > 1;
+        let tt_idx = (hash as usize) & (TT_SIZE - 1);
+        let tt_entry = Some(self.tt[tt_idx]).filter(|e| e.hash == hash);
+        let tt_move = tt_entry.and_then(|e| e.best_move);
+
+        if let Some(entry) = tt_entry
+            && !is_pv
+            && excluded.is_none()
+            && entry.depth as i32 >= depth
         {
-            moves.swap(0, idx);
+            let score = score_from_tt(entry.score, ply);
+            let usable = match entry.flag {
+                TTFlag::Exact => true,
+                TTFlag::LowerBound => score >= beta,
+                TTFlag::UpperBound => score <= alpha,
+            };
+            if usable {
+                return score;
+            }
         }
 
-        let original_alpha = alpha;
-        let mut best_move_found = None;
+        let eval = if in_check { NO_EVAL } else { evaluate(pos) };
+        self.static_evals[ply] = eval;
 
-        for (i, mv) in moves.iter().enumerate() {
-            let mv = *mv;
-            let undo = pos.make_move(mv);
+        let improving = !in_check
+            && ply >= 2
+            && self.static_evals[ply - 2] != NO_EVAL
+            && eval > self.static_evals[ply - 2];
 
-            let is_quiet = matches!(
-                mv.flag,
-                MoveFlag::Quiet
-                    | MoveFlag::DoublePawnPush
-                    | MoveFlag::KingCastle
-                    | MoveFlag::QueenCastle
-            );
-            let gives_check = pos.is_in_check(pos.side_to_move);
+        if !is_pv && !in_check && excluded.is_none() && beta.abs() < MATE_BOUND {
+            if depth <= 6 && eval - 80 * (depth - improving as i32) >= beta {
+                return eval;
+            }
 
-            let reduction = if i >= 3 && depth >= 3 && is_quiet && !in_check && !gives_check {
-                let d = (depth as usize).min(63);
-                let m = i.min(63);
-                let mut r = self.lmr_table[d][m] as i32;
+            let has_pieces = (1..=4).any(|p| pos.bitboards.pieces[side as usize][p] != 0);
 
-                if is_pv {
-                    r -= 1;
-                };
-                if improving {
-                    r -= 1;
-                };
+            if depth >= 3 && eval >= beta && has_pieces && self.played[ply + 1] != NO_MOVE {
+                let r = 3 + depth / 4;
 
-                let piece = pos.bitboards.mailbox[mv.from as usize].map_or(0, |(_, p)| p as usize);
-                r -= (self.history[piece][mv.to as usize] / 4096).clamp(-2, 2);
+                self.played[ply + 2] = NO_MOVE;
+                let null_undo = pos.make_null_move();
+                let raw = self.negamax(pos, depth - 1 - r, ply + 1, -beta, -beta + 1, None);
+                pos.undo_null_move(null_undo);
 
-                r.clamp(0, (depth as i32) - 1) as u32
-            } else {
-                0
-            };
-
-            let raw = if i == 0 {
-                self.negamax(pos, depth - 1, ply + 1, -beta, -alpha, is_pv, deadline)
-            } else {
-                let reduced_depth = (depth - 1).saturating_sub(reduction);
-
-                let mut zw = self.negamax(
-                    pos,
-                    reduced_depth,
-                    ply + 1,
-                    -alpha - 1,
-                    -alpha,
-                    false,
-                    deadline,
-                );
-
-                if zw == TIMEOUT {
-                    pos.undo_move(mv, undo);
+                if raw == TIMEOUT {
                     return TIMEOUT;
                 }
 
-                if reduction > 0 && -zw > alpha {
-                    zw = self.negamax(pos, depth - 1, ply + 1, -alpha - 1, -alpha, false, deadline);
-                    if zw == TIMEOUT {
-                        pos.undo_move(mv, undo);
-                        return TIMEOUT;
-                    }
+                if -raw >= beta {
+                    return beta;
+                }
+            }
+        }
+
+        let mut singular = 0;
+        if let Some(entry) = tt_entry
+            && let Some(tm) = tt_move
+            && can_extend
+            && depth >= 8
+            && entry.depth as i32 >= depth - 3
+            && !matches!(entry.flag, TTFlag::UpperBound)
+            && entry.score.abs() < MATE_BOUND
+        {
+            let singular_beta = entry.score - 2 * depth;
+            let score = self.negamax(
+                pos,
+                (depth - 1) / 2,
+                ply,
+                singular_beta - 1,
+                singular_beta,
+                Some(tm),
+            );
+
+            if score == TIMEOUT {
+                return TIMEOUT;
+            }
+
+            if score < singular_beta {
+                singular = 1;
+            } else if !is_pv && singular_beta >= beta {
+                return singular_beta;
+            }
+        }
+
+        let mut moves = self.score_moves(pos, pos.get_pseudo_legal_moves(), ply, tt_move);
+
+        let original_alpha = alpha;
+        let mut best_score = -INFINITY;
+        let mut best_move = None;
+        let mut searched = 0;
+        let mut quiets = [0usize; 64];
+        let mut n_quiets = 0;
+
+        for i in 0..moves.len() {
+            let (_, mv) = pick_move(&mut moves, i);
+            if Some(mv) == excluded {
+                continue;
+            }
+
+            let quiet = is_quiet(mv);
+            let pt = piece_to(pos, mv);
+
+            if quiet && !is_pv && !in_check && depth <= 6 && best_score > -MATE_BOUND {
+                let max_quiets = (3 + depth * depth) / if improving { 1 } else { 2 };
+                if n_quiets as i32 >= max_quiets || eval + 100 + 100 * depth <= alpha {
+                    continue;
+                }
+            }
+
+            let history = if quiet {
+                self.quiet_history(ply, pt)
+            } else {
+                0
+            };
+
+            self.played[ply + 2] = pt;
+            let undo = pos.make_move(mv);
+            if pos.is_in_check(side) {
+                pos.undo_move(mv, undo);
+                continue;
+            }
+            searched += 1;
+
+            let gives_check = pos.is_in_check(pos.side_to_move);
+            let new_depth = depth - 1 + if Some(mv) == tt_move { singular } else { 0 };
+
+            let raw = if searched == 1 {
+                self.negamax(pos, new_depth, ply + 1, -beta, -alpha, None)
+            } else {
+                let reduction = if searched > 3 && depth >= 3 && quiet && !in_check && !gives_check
+                {
+                    let r = self.lmr_table[(depth as usize).min(63)][searched.min(63)] as i32
+                        - is_pv as i32
+                        - improving as i32
+                        - (history / 8192).clamp(-2, 2);
+                    r.clamp(0, depth - 2)
+                } else {
+                    0
+                };
+
+                let mut zw = self.negamax(
+                    pos,
+                    new_depth - reduction,
+                    ply + 1,
+                    -alpha - 1,
+                    -alpha,
+                    None,
+                );
+
+                if zw != TIMEOUT && reduction > 0 && -zw > alpha {
+                    zw = self.negamax(pos, new_depth, ply + 1, -alpha - 1, -alpha, None);
                 }
 
-                if -zw > alpha && -zw < beta {
-                    self.negamax(pos, depth - 1, ply + 1, -beta, -alpha, true, deadline)
-                } else {
-                    zw
+                if zw != TIMEOUT && -zw > alpha && -zw < beta {
+                    zw = self.negamax(pos, new_depth, ply + 1, -beta, -alpha, None);
                 }
+
+                zw
             };
 
             pos.undo_move(mv, undo);
@@ -905,55 +1011,63 @@ impl Bot {
             }
 
             let score = -raw;
+            best_score = best_score.max(score);
 
-            if score >= beta {
-                if is_quiet {
+            if score > alpha {
+                alpha = score;
+                best_move = Some(mv);
+            }
+
+            if alpha >= beta {
+                if quiet {
                     let k = &mut self.killers[ply];
                     if k[0] != Some(mv) {
                         k[1] = k[0];
                         k[0] = Some(mv);
                     }
 
-                    let piece =
-                        pos.bitboards.mailbox[mv.from as usize].map_or(0, |(_, p)| p as usize);
-                    self.history[piece][mv.to as usize] += (depth * depth) as i32;
+                    let bonus = (16 * depth * depth).min(1600);
+                    self.update_quiet_history(ply, pt, bonus);
+                    for &other in &quiets[..n_quiets] {
+                        self.update_quiet_history(ply, other, -bonus);
+                    }
                 }
-
-                self.tt[tt_idx] = TTEntry {
-                    hash,
-                    depth,
-                    score: beta,
-                    flag: TTFlag::LowerBound,
-                    best_move: Some(mv),
-                };
-
-                return beta;
+                break;
             }
 
-            if score > alpha {
-                alpha = score;
-                best_move_found = Some(mv);
-            }
-
-            if score > alpha {
-                alpha = score;
-                best_move_found = Some(mv);
+            if quiet && n_quiets < quiets.len() {
+                quiets[n_quiets] = pt;
+                n_quiets += 1;
             }
         }
 
-        self.tt[tt_idx] = TTEntry {
-            hash,
-            depth,
-            score: alpha,
-            flag: if alpha > original_alpha {
-                TTFlag::Exact
+        if searched == 0 {
+            return if excluded.is_some() {
+                alpha
+            } else if in_check {
+                -CHECKMATE_SCORE + ply as i32
             } else {
-                TTFlag::UpperBound
-            },
-            best_move: best_move_found,
-        };
+                0
+            };
+        }
 
-        alpha
+        if excluded.is_none() {
+            self.tt[tt_idx] = TTEntry {
+                hash,
+                depth: depth as u32,
+                score: score_to_tt(best_score, ply),
+                flag: if best_score >= beta {
+                    TTFlag::LowerBound
+                } else if best_score > original_alpha {
+                    TTFlag::Exact
+                } else {
+                    TTFlag::UpperBound
+                },
+                best_move: best_move.or(tt_move),
+            };
+        }
+
+        best_score
     }
 
     pub fn best_move(&mut self, gs: &mut GameState) -> Option<Move> {
@@ -963,111 +1077,138 @@ impl Bot {
             return Some(mv);
         }
 
-        self.history = [[0; 64]; 6];
+        self.deadline = Instant::now() + self.max_time.unwrap_or(Duration::from_millis(500));
+        self.timed_out = false;
         self.killers = [[None; 2]; MAX_DEPTH];
+        self.played = [NO_MOVE; MAX_DEPTH + 2];
+        self.hashes = gs.past_hashes().collect();
+        self.root_idx = self.hashes.len();
+        self.hashes.push(gs.position.zobrist_hash());
+        self.static_evals[0] = if gs.position.is_in_check(gs.position.side_to_move) {
+            NO_EVAL
+        } else {
+            evaluate(&gs.position)
+        };
 
-        let mut moves = gs.position.get_legal_moves();
-        if moves.is_empty() {
-            return None;
-        }
+        let legal = gs.position.get_legal_moves();
+        let mut moves = self.score_moves(&gs.position, legal, 0, None);
+        moves.sort_by_key(|&(order, _)| -order);
 
-        moves.sort_unstable_by_key(|&mv| -self.score_move(&gs.position, mv, 0));
+        let mut best_move = moves.first()?.1;
+        let mut prev_score = 0;
 
-        let deadline = Instant::now() + self.max_time.unwrap_or(Duration::from_millis(500));
-        let mut best_move = moves.first().copied();
-        let mut prev_score = 0i32;
-
-        for depth in 1..=self.depth {
-            if Instant::now() >= deadline || self.stop.load(Ordering::Relaxed) {
+        for depth in 1..=self.depth.min(MAX_DEPTH as u32 - 1) as i32 {
+            if Instant::now() >= self.deadline {
                 break;
             }
+            self.root_depth = depth;
 
-            if let Some(bm) = best_move
-                && let Some(idx) = moves.iter().position(|&m| m == bm)
-            {
-                moves.swap(0, idx);
-            }
-
-            self.killers = [[None; 2]; MAX_DEPTH];
-
-            const INIT_DELTA: i32 = 50;
-
+            let mut delta = 50;
             let (mut alpha, mut beta) = if depth < 3 {
-                (-CHECKMATE_SCORE - 1, CHECKMATE_SCORE + 1)
+                (-INFINITY, INFINITY)
             } else {
-                (prev_score - INIT_DELTA, prev_score + INIT_DELTA)
+                (
+                    (prev_score - delta).max(-INFINITY),
+                    (prev_score + delta).min(INFINITY),
+                )
             };
-            let mut delta = INIT_DELTA;
 
-            let (completed_move, completed_score) = 'asp: loop {
-                if Instant::now() >= deadline || self.stop.load(Ordering::Relaxed) {
-                    return best_move;
-                }
+            loop {
+                let mut best_score = -INFINITY;
+                let mut raised = alpha;
 
-                let mut best_this_iter = None;
-                let mut score_this_iter = alpha;
+                for i in 0..moves.len() {
+                    let mv = moves[i].1;
+                    self.played[2] = piece_to(&gs.position, mv);
+                    let pos = &mut gs.position;
+                    let undo = pos.make_move(mv);
 
-                for &mv in &moves {
-                    if self.stop.load(Ordering::Relaxed) {
-                        return best_move;
+                    let mut raw = TIMEOUT;
+                    if i > 0 {
+                        raw = self.negamax(pos, depth - 1, 1, -raised - 1, -raised, None);
+                    }
+                    if i == 0 || (raw != TIMEOUT && -raw > raised) {
+                        raw = self.negamax(pos, depth - 1, 1, -beta, -raised, None);
                     }
 
-                    let undo = gs.position.make_move(mv);
-                    let raw = self.negamax(
-                        &mut gs.position,
-                        depth - 1,
-                        1,
-                        -beta,
-                        -score_this_iter,
-                        true,
-                        deadline,
-                    );
                     gs.position.undo_move(mv, undo);
 
                     if raw == TIMEOUT {
-                        return best_move;
+                        return Some(best_move);
                     }
 
                     let score = -raw;
+                    best_score = best_score.max(score);
+
+                    if score > raised {
+                        raised = score;
+                        best_move = mv;
+                        moves[..=i].rotate_right(1);
+                    }
 
                     if score >= beta {
-                        if let Some(idx) = moves.iter().position(|&m| m == mv) {
-                            moves.swap(0, idx);
-                        }
-                        beta = (beta + delta).min(CHECKMATE_SCORE + 1);
-                        delta *= 2;
-                        continue 'asp;
-                    }
-
-                    if score > score_this_iter {
-                        score_this_iter = score;
-                        best_this_iter = Some(mv);
+                        break;
                     }
                 }
 
-                if score_this_iter <= alpha {
-                    alpha = (alpha - delta).max(-CHECKMATE_SCORE - 1);
-                    delta *= 2;
-                    continue 'asp;
+                if best_score <= alpha {
+                    alpha = (best_score - delta).max(-INFINITY);
+                } else if best_score >= beta {
+                    beta = (best_score + delta).min(INFINITY);
+                } else {
+                    prev_score = best_score;
+                    break;
                 }
-
-                break 'asp (best_this_iter, score_this_iter);
-            };
-
-            if let Some(mv) = completed_move {
-                best_move = Some(mv);
-                prev_score = completed_score;
+                delta *= 2;
             }
         }
 
-        best_move
+        Some(best_move)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_rooks_mate_without_repeating() {
+        let mut gs = GameState::from_fen("8/8/8/4k3/8/8/8/KRR5 w - - 0 1");
+        let mut bot = Bot::with_depth(6);
+        bot.max_time = Some(Duration::from_secs(60));
+        while gs.result == GameResult::Ongoing {
+            let mv = bot.best_move(&mut gs).unwrap();
+            gs.make_move(mv).unwrap();
+        }
+        assert_eq!(gs.result, GameResult::Checkmate(Color::White));
     }
 
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+    #[test]
+    fn sees_repetitions_from_the_game() {
+        let mut gs = GameState::from_fen("6k1/8/8/8/8/8/8/KQ6 w - - 0 1");
+        for (from, to) in [(1, 2), (62, 63), (2, 1), (63, 62)] {
+            let mv = gs
+                .position
+                .get_legal_moves()
+                .into_iter()
+                .find(|m| m.from == from && m.to == to)
+                .unwrap();
+            gs.make_move(mv).unwrap();
+        }
+
+        let mut bot = Bot::new();
+        bot.hashes = gs.past_hashes().collect();
+        bot.hashes.push(gs.position.zobrist_hash());
+        assert!(bot.is_repetition(&gs.position));
+        bot.hashes[0] = 0;
+        assert!(!bot.is_repetition(&gs.position));
     }
 
-    pub fn reset_stop(&self) {
-        self.stop.store(false, Ordering::Relaxed);
+    #[test]
+    fn stop_flag_ends_the_search() {
+        let mut bot = Bot::with_time(Duration::from_secs(3600));
+        bot.stop_flag().store(true, Ordering::Relaxed);
+        let mut gs = GameState::from_fen("6k1/8/8/8/8/8/8/KQ6 w - - 0 1");
+        assert!(bot.best_move(&mut gs).is_some());
     }
 }

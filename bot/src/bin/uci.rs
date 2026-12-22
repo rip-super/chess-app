@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -10,7 +11,9 @@ fn main() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    let bot = Arc::new(Mutex::new(Bot::new()));
+    let bot = Bot::new();
+    let stop = bot.stop_flag();
+    let bot = Arc::new(Mutex::new(bot));
     let mut game = GameState::new();
 
     let search_handle: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
@@ -40,9 +43,11 @@ fn main() {
 
             "go" => {
                 if let Some(handle) = search_handle.lock().unwrap().take() {
-                    bot.lock().unwrap().stop();
+                    stop.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                 }
+
+                stop.store(false, Ordering::Relaxed);
 
                 let bot_clone = bot.clone();
                 let mut game_clone = game.clone();
@@ -60,14 +65,14 @@ fn main() {
 
             "stop" => {
                 if let Some(handle) = search_handle.lock().unwrap().take() {
-                    bot.lock().unwrap().stop();
+                    stop.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                 }
             }
 
             "quit" => {
                 if let Some(handle) = search_handle.lock().unwrap().take() {
-                    bot.lock().unwrap().stop();
+                    stop.store(true, Ordering::Relaxed);
                     let _ = handle.join();
                 }
                 break;
@@ -117,6 +122,8 @@ fn process_go(cmd: &str, bot: &mut Bot, game: &mut GameState) {
     if cmd.contains("movetime") {
         let ms = get_labeled_int(cmd, "movetime", &labels, 500);
         bot.max_time = Some(Duration::from_millis(ms as u64));
+    } else if cmd.contains("infinite") {
+        bot.max_time = Some(Duration::from_secs(24 * 60 * 60));
     } else {
         let wtime = get_labeled_int(cmd, "wtime", &labels, 0);
         let btime = get_labeled_int(cmd, "btime", &labels, 0);
@@ -139,8 +146,6 @@ fn process_go(cmd: &str, bot: &mut Bot, game: &mut GameState) {
 
         bot.max_time = Some(Duration::from_millis(think_time as u64));
     }
-
-    bot.reset_stop();
 
     if let Some(best) = bot.best_move(game) {
         println!("bestmove {}", move_to_uci(best));

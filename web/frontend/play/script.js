@@ -1046,7 +1046,7 @@ function connect() {
         }
 
         if (msg.type === "bot_move_request") {
-            botWorker.postMessage({ fen: msg.fen, searchMs: msg.searchMs ?? 1000 });
+            botWorker.postMessage({ fen: msg.fen, moves: msg.moves, searchMs: msg.searchMs ?? 1000 });
             return;
         }
 

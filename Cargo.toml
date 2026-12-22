@@ -2,6 +2,10 @@
 members = ["engine", "cli", "wasm", "bot", "gauntlet"]
 resolver = "3"
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 [profile.rel-info]
 inherits = "release"
 debug = true

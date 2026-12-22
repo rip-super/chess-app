@@ -32,7 +32,7 @@ the bot (`bot/`) is a separate wrapper that uses the engine to actually search f
 
 * MVV-LVA capture ordering
 * Killer moves
-* History heuristic
+* History heuristic (with continuation history)
 
 ### Pruning / Reductions
 
@@ -40,6 +40,8 @@ the bot (`bot/`) is a separate wrapper that uses the engine to actually search f
 * Static Exchange Evaluation (SEE)
 * Null Move Pruning (NMP)
 * Late Move Reductions (LMR)
+* Reverse futility, futility and late move pruning
+* Check and singular extensions
 
 ### Other
 

@@ -129,6 +129,7 @@ class BotPlayer {
         human?.send(JSON.stringify({
             type: "bot_move_request",
             fen: game.engine.get_fen(),
+            moves: game.engine.move_history(),
             searchMs: this.pendingSearchMs ?? BOT_SEARCH_MS[this.tcId] ?? 1000,
         }));
     }

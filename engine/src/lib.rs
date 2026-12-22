@@ -18,6 +18,7 @@ const NOT_A_FILE: u64 = 0xFEFEFEFEFEFEFEFE;
 const NOT_H_FILE: u64 = 0x7F7F7F7F7F7F7F7F;
 const NOT_HG_FILE: u64 = 0x3F3F3F3F3F3F3F3F;
 const NOT_AB_FILE: u64 = 0xFCFCFCFCFCFCFCFC;
+const PROMOTION_RANKS: u64 = 0xFF000000000000FF;
 
 #[rustfmt::skip]
 const BISHOP_RELEVANT_BITS: [u32; 64] = [
@@ -466,29 +467,24 @@ impl Bitboards {
 // region: Rng
 
 pub struct Rng {
-    state: u32,
+    state: u64,
 }
 
 impl Rng {
     pub fn new(seed: u32) -> Rng {
-        Rng { state: seed }
+        Rng { state: seed as u64 }
     }
 
     pub fn next_u32(&mut self) -> u32 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 17;
-        self.state ^= self.state << 5;
-
-        self.state
+        (self.next_u64() >> 32) as u32
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        let n1 = (self.next_u32() as u64) & 0xFFFF;
-        let n2 = (self.next_u32() as u64) & 0xFFFF;
-        let n3 = (self.next_u32() as u64) & 0xFFFF;
-        let n4 = (self.next_u32() as u64) & 0xFFFF;
-
-        n1 | (n2 << 16) | (n3 << 32) | (n4 << 48)
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
     }
 
     fn generate_magic_number(&mut self) -> u64 {
@@ -801,6 +797,10 @@ impl Position {
 
     pub fn zobrist_hash(&self) -> u64 {
         self.hash
+    }
+
+    pub fn halfmove_clock(&self) -> u32 {
+        self.halfmove_clock
     }
 
     pub fn piece_on(&self, square: u8) -> Option<(Color, Piece)> {
@@ -1148,7 +1148,7 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
     }
 
-    fn get_pawn_moves(&self, moves: &mut Vec<Move>) {
+    fn get_pawn_moves(&self, moves: &mut Vec<Move>, captures_only: bool) {
         let color = self.side_to_move;
         let idx = color as usize;
         let enemy_idx = color.opposite() as usize;
@@ -1161,6 +1161,11 @@ impl Position {
             (our_pawns << 8) & empty
         } else {
             (our_pawns >> 8) & empty
+        };
+        let single_pushes = if captures_only {
+            single_pushes & PROMOTION_RANKS
+        } else {
+            single_pushes
         };
 
         for to in BitIter::new(single_pushes) {
@@ -1190,7 +1195,9 @@ impl Position {
             }
         }
 
-        let double_push_mask = if color == Color::White {
+        let double_push_mask = if captures_only {
+            0
+        } else if color == Color::White {
             0x000000000000FF00
         } else {
             0x00FF000000000000
@@ -1343,7 +1350,15 @@ impl Position {
         }
     }
 
-    fn get_pseudo_legal_moves(&self) -> Vec<Move> {
+    pub fn get_pseudo_legal_moves(&self) -> Vec<Move> {
+        self.generate_moves(false)
+    }
+
+    pub fn get_pseudo_legal_captures(&self) -> Vec<Move> {
+        self.generate_moves(true)
+    }
+
+    fn generate_moves(&self, captures_only: bool) -> Vec<Move> {
         let mut moves = Vec::with_capacity(80);
         let color = self.side_to_move;
         let idx = color as usize;
@@ -1353,13 +1368,19 @@ impl Position {
         let our_pieces = self.bitboards.color[idx];
         let enemy_occupancy = self.bitboards.color[enemy_idx];
 
+        let targets = if captures_only {
+            enemy_occupancy
+        } else {
+            !our_pieces
+        };
+
         use Piece::*;
 
-        self.get_pawn_moves(&mut moves);
+        self.get_pawn_moves(&mut moves, captures_only);
 
         let knights = self.bitboards.pieces[idx][Knight as usize];
         for from in BitIter::new(knights) {
-            let attacks = KNIGHT_ATTACKS[from as usize] & !our_pieces;
+            let attacks = KNIGHT_ATTACKS[from as usize] & targets;
             for to in BitIter::new(attacks) {
                 let flag = if (1 << to) & enemy_occupancy != 0 {
                     MoveFlag::Capture
@@ -1377,7 +1398,7 @@ impl Position {
 
         let bishops = self.bitboards.pieces[idx][Bishop as usize];
         for from in BitIter::new(bishops) {
-            let attacks = get_bishop_attacks(from as usize, all_occupancy) & !our_pieces;
+            let attacks = get_bishop_attacks(from as usize, all_occupancy) & targets;
             for to in BitIter::new(attacks) {
                 let flag = if (1 << to) & enemy_occupancy != 0 {
                     MoveFlag::Capture
@@ -1395,7 +1416,7 @@ impl Position {
 
         let rooks = self.bitboards.pieces[idx][Rook as usize];
         for from in BitIter::new(rooks) {
-            let attacks = get_rook_attacks(from as usize, all_occupancy) & !our_pieces;
+            let attacks = get_rook_attacks(from as usize, all_occupancy) & targets;
             for to in BitIter::new(attacks) {
                 let flag = if (1 << to) & enemy_occupancy != 0 {
                     MoveFlag::Capture
@@ -1415,7 +1436,7 @@ impl Position {
         for from in BitIter::new(queens) {
             let attacks = (get_bishop_attacks(from as usize, all_occupancy)
                 | get_rook_attacks(from as usize, all_occupancy))
-                & !our_pieces;
+                & targets;
             for to in BitIter::new(attacks) {
                 let flag = if (1 << to) & enemy_occupancy != 0 {
                     MoveFlag::Capture
@@ -1433,7 +1454,7 @@ impl Position {
 
         let king = self.bitboards.pieces[idx][King as usize];
         for from in BitIter::new(king) {
-            let attacks = KING_ATTACKS[from as usize] & !our_pieces;
+            let attacks = KING_ATTACKS[from as usize] & targets;
             for to in BitIter::new(attacks) {
                 let flag = if (1u64 << to) & enemy_occupancy != 0 {
                     MoveFlag::Capture
@@ -1450,7 +1471,9 @@ impl Position {
             }
         }
 
-        self.get_castle_moves(&mut moves);
+        if !captures_only {
+            self.get_castle_moves(&mut moves);
+        }
 
         moves
     }
@@ -1558,6 +1581,14 @@ impl GameState {
             let legal = self.position.get_legal_moves();
             self.update_game_result(&legal);
         }
+    }
+
+    pub fn past_hashes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.history.iter().map(|(_, undo)| undo.hash)
+    }
+
+    pub fn past_moves(&self) -> impl Iterator<Item = Move> + '_ {
+        self.history.iter().map(|(mv, _)| *mv)
     }
 
     fn update_repetition(&mut self) {
@@ -1704,6 +1735,47 @@ fn perft(gs: &mut GameState, depth: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zobrist_keys_are_independent() {
+        let k = ZobristKeys::new();
+        let mut basis = [0u64; 64];
+        for mut x in k.pieces.into_iter().flatten().flatten() {
+            while x != 0 {
+                let top = 63 - x.leading_zeros() as usize;
+                if basis[top] == 0 {
+                    basis[top] = x;
+                    break;
+                }
+                x ^= basis[top];
+            }
+        }
+        assert!(basis.iter().all(|&b| b != 0));
+    }
+
+    #[test]
+    fn captures_match_filtered_moves() {
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 b kq - 0 1",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "8/P6k/8/8/8/8/7K/8 w - - 0 1",
+        ] {
+            let pos = Position::from_fen(fen);
+            let mut all = pos.get_pseudo_legal_moves();
+            all.retain(|m| {
+                !matches!(
+                    m.flag,
+                    MoveFlag::Quiet
+                        | MoveFlag::DoublePawnPush
+                        | MoveFlag::KingCastle
+                        | MoveFlag::QueenCastle
+                )
+            });
+            assert!(!all.is_empty());
+            assert_eq!(all, pos.get_pseudo_legal_captures(), "{fen}");
+        }
+    }
 
     mod perft {
         use super::*;

@@ -249,6 +249,11 @@ impl ChessEngine {
         self.gs.make_move(mv.0).map_err(JsValue::from_str)
     }
 
+    pub fn move_history(&self) -> String {
+        let moves: Vec<String> = self.gs.past_moves().map(mv_to_uci).collect();
+        moves.join(" ")
+    }
+
     pub fn undo_move(&mut self) {
         self.gs.undo_move();
     }
@@ -286,10 +291,26 @@ impl ChessBot {
         self.bot.max_time = None;
     }
 
-    pub fn best_move(&mut self, fen: &str) -> Option<String> {
-        let mut gs = GameState::from_fen(fen);
+    pub fn best_move(&mut self, fen: &str, moves: Option<String>) -> Option<String> {
+        let mut gs = moves
+            .and_then(|m| replay(&m))
+            .filter(|gs| gs.position.to_fen() == fen)
+            .unwrap_or_else(|| GameState::from_fen(fen));
         self.bot.best_move(&mut gs).map(mv_to_uci)
     }
+}
+
+fn replay(moves: &str) -> Option<GameState> {
+    let mut gs = GameState::new();
+    for uci in moves.split_whitespace() {
+        let mv = gs
+            .position
+            .get_legal_moves()
+            .into_iter()
+            .find(|&m| mv_to_uci(m) == uci)?;
+        gs.make_move(mv).ok()?;
+    }
+    Some(gs)
 }
 
 fn mv_to_uci(mv: Move) -> String {
