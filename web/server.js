@@ -3,7 +3,7 @@ import { createNodeWebSocket } from "@hono/node-ws";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { readFile } from "fs/promises";
-import init, { ChessEngine, ChessBot } from "./frontend/wasm/wasm.js";
+import init, { ChessEngine } from "./frontend/wasm/wasm.js";
 
 const wasm = await readFile(new URL("./frontend/wasm/wasm_bg.wasm", import.meta.url));
 await init({ module_or_path: wasm });
@@ -26,11 +26,9 @@ const TIME_CONTROLS = {
     "30+0": { initial: 30 * 60_000, increment: 0 },
 };
 
-const BOT_SEARCH_MS = {
-    "1+0": 250, "1+1": 250, "2+1": 400,
-    "3+0": 550, "3+2": 550, "5+0": 850,
-    "10+0": 1200, "15+10": 1700, "30+0": 2600,
-};
+const BOT_MAX_MOVE_MS = 5000;
+const BOT_MIN_SEARCH_MS = 20;
+const BOT_CLOCK_RESERVE_MS = 15_000;
 
 const BOT_ADJECTIVES = [
     "Quiet", "Swift", "Bold", "Silver", "Golden",
@@ -68,8 +66,6 @@ class BotPlayer {
         this.isBot = true;
         this.tcId = tcId;
         this.humanLike = humanLike;
-        this.bot = new ChessBot();
-        this.bot.set_move_time(BOT_SEARCH_MS[tcId] ?? 1000);
         this.pendingSearchMs = null;
         this.moveTimer = null;
         this.moveRequestSentAt = null;
@@ -79,10 +75,17 @@ class BotPlayer {
         if (typeof data !== "string") return;
         try {
             const msg = JSON.parse(data);
-            if (msg.type === "sync" || (msg.type === "move" && msg.result === "ongoing")) {
+            if (msg.type === "sync" || msg.type === "opponent_reconnected" || (msg.type === "move" && msg.result === "ongoing")) {
                 this.scheduleMoveOnTurn();
             }
         } catch { }
+    }
+
+    moveBudget(game) {
+        const { increment } = TIME_CONTROLS[this.tcId];
+        const used = game.clockActive === this.color ? Date.now() - game.lastTickAt : 0;
+        const spare = Math.max(0, game.clocks[this.color] - used - BOT_CLOCK_RESERVE_MS);
+        return Math.min(spare / 40 + increment * 0.6, spare / 5, BOT_MAX_MOVE_MS);
     }
 
     scheduleMoveOnTurn() {
@@ -93,28 +96,26 @@ class BotPlayer {
         if (this.moveTimer) clearTimeout(this.moveTimer);
 
         const introBuffer = game.movesPlayed === 0 ? 3500 : 0;
+        const budget = this.moveBudget(game);
 
         if (!this.humanLike) {
-            this.pendingSearchMs = BOT_SEARCH_MS[this.tcId] ?? 1000;
-            this.bot.set_move_time(this.pendingSearchMs);
+            this.pendingSearchMs = Math.max(BOT_MIN_SEARCH_MS, Math.round(budget));
             this.moveTimer = setTimeout(() => this.makeMove(), introBuffer);
             return;
         }
 
         const isOpening = game.movesPlayed < 12;
 
-        const pause = isOpening
+        const pause = Math.min(budget * 0.4, isOpening
             ? 500 + Math.random() * 700
-            : 1000 + Math.random() * 1800;
+            : 1000 + Math.random() * 1800);
 
-        const base = BOT_SEARCH_MS[this.tcId] ?? 1000;
         const r = Math.random();
         const mult = r < 0.08 ? 0.1 + Math.random() * 0.15
             : r < 0.13 ? 1.9 + Math.random() * 0.6
                 : 0.5 + Math.random() * 1.0;
 
-        this.pendingSearchMs = Math.max(80, Math.round(base * mult));
-        this.bot.set_move_time(this.pendingSearchMs);
+        this.pendingSearchMs = Math.max(BOT_MIN_SEARCH_MS, Math.round((budget - pause) * mult));
 
         this.moveTimer = setTimeout(() => this.makeMove(), introBuffer + pause);
     }
@@ -130,7 +131,7 @@ class BotPlayer {
             type: "bot_move_request",
             fen: game.engine.get_fen(),
             moves: game.engine.move_history(),
-            searchMs: this.pendingSearchMs ?? BOT_SEARCH_MS[this.tcId] ?? 1000,
+            searchMs: this.pendingSearchMs,
         }));
     }
 
@@ -804,7 +805,7 @@ app.get("/ws/:gameId", upgradeWebSocket((c) => {
 
                 const elapsed = botPlayer.moveRequestSentAt ? Date.now() - botPlayer.moveRequestSentAt : 999;
                 const wasInstant = elapsed < Math.min(200, (botPlayer.pendingSearchMs ?? 1000) * 0.25);
-                const postPause = wasInstant ? 200 + Math.random() * 600 : 0;
+                const postPause = wasInstant ? Math.min(200 + Math.random() * 600, game.clocks[botColor] / 50) : 0;
 
                 botPlayer.moveRequestSentAt = null;
 

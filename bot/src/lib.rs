@@ -152,7 +152,7 @@ fn build_lmr_table() -> Box<[[u32; 64]; 64]> {
 
     for depth in 1..64 {
         for moves in 1..64 {
-            let r = (depth as f64).ln() * (moves as f64).ln() / 2.0;
+            let r = 0.51 + (depth as f64).ln() * (moves as f64).ln() / 1.43;
             t[depth][moves] = (r as u32).max(1);
         }
     }
@@ -583,14 +583,14 @@ impl Bot {
             && eval > self.static_evals[ply - 2];
 
         if !is_pv && !in_check && excluded.is_none() && beta.abs() < MATE_BOUND {
-            if depth <= 6 && eval - 80 * (depth - improving as i32) >= beta {
+            if depth <= 6 && eval - 57 * (depth - improving as i32) >= beta {
                 return eval;
             }
 
             let has_pieces = (1..=4).any(|p| pos.bitboards.pieces[side as usize][p] != 0);
 
             if depth >= 3 && eval >= beta && has_pieces && self.played[ply + 1] != NO_MOVE {
-                let r = 3 + depth / 4;
+                let r = (327 + 17 * depth) / 100;
 
                 self.played[ply + 2] = NO_MOVE;
                 let null_undo = pos.make_null_move();
@@ -656,8 +656,8 @@ impl Bot {
             let pt = piece_to(pos, mv);
 
             if quiet && !is_pv && !in_check && depth <= 6 && best_score > -MATE_BOUND {
-                let max_quiets = (3 + depth * depth) / if improving { 1 } else { 2 };
-                if n_quiets as i32 >= max_quiets || eval + 100 + 100 * depth <= alpha {
+                let max_quiets = (3 + 147 * depth * depth / 100) / if improving { 1 } else { 2 };
+                if n_quiets as i32 >= max_quiets || eval + 130 + 54 * depth <= alpha {
                     continue;
                 }
             }
@@ -687,7 +687,7 @@ impl Bot {
                     let r = self.lmr_table[(depth as usize).min(63)][searched.min(63)] as i32
                         - is_pv as i32
                         - improving as i32
-                        - (history / 8192).clamp(-2, 2);
+                        - (history / 9484).clamp(-2, 2);
                     r.clamp(0, depth - 2)
                 } else {
                     0
@@ -812,7 +812,7 @@ impl Bot {
             }
             self.root_depth = depth;
 
-            let mut delta = 50;
+            let mut delta = 30;
             let (mut alpha, mut beta) = if depth < 3 {
                 (-INFINITY, INFINITY)
             } else {
